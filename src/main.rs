@@ -38,7 +38,6 @@ pub struct Translate {
 
 #[tokio::main]
 async fn main() {
-    dotenvy::dotenv().ok();
     pretty_env_logger::init();
     log::info!("Starting bot");
 
@@ -72,6 +71,7 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
     let chat_id = msg.chat.id;
     let key = chat_id.to_string().parse::<i64>().unwrap() / 1000;
     let key = i32::try_from(key).unwrap();
+    let server_addr = std::env::var("SERVER_ADDRESS").unwrap();
     match cmd {
         Command::Help => {
             bot.send_message(chat_id, Command::descriptions().to_string())
@@ -83,7 +83,7 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
             params.insert("name", name);
             params.insert("password", password);
             let resp = client
-                .post("http://localhost:3000/user/create/")
+                .post(format!("{}/user/create/", server_addr))
                 .json(&params)
                 .send()
                 .await?;
@@ -103,7 +103,7 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
             params.insert("target_language", target_language);
             params.insert("source_language", source_language);
             let url = format!(
-                "http://localhost:3000/translate/"
+                "{}/translate/", server_addr
             );
             let resp = client.post(url).json(&params).send().await?;
             let resp_translate = resp.json::<Translate>().await?;
@@ -113,8 +113,8 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
             params.insert("source_language", resp_translate.source_language);
             params.insert("target_text", resp_translate.target_text);
             let url = format!(
-                "http://localhost:3000/user/key/{}/wordpair/create/",
-                key.to_string()
+                "{}/user/key/{}/wordpair/create/",
+                server_addr, key.to_string()
             );
             let resp = client.post(url).json(&params).send().await?;
             let resp_word_pair = resp.json::<WordPair>().await?;
@@ -132,8 +132,8 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
         }
         Command::Get {} => {
             let url = format!(
-                "http://localhost:3000/user/key/{}/wordpairs/",
-                key.to_string()
+                "{}/user/key/{}/wordpairs/",
+                server_addr, key.to_string()
             );
             let resp = client.get(url).send().await?;
             let resp_word_pairs = resp.json::<Vec<WordPair>>().await?;
