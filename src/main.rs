@@ -1,49 +1,59 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use teloxide::{prelude::*, utils::command::BotCommands};
+use teloxide::{ApiError, RequestError, prelude::*, utils::command::BotCommands};
+
+use crate::{
+    application::services::chat::chat_manager::ChatManager,
+    infrastructure::{
+        external_api::backend::backend_requests::{CreateUserRequest, LoginByKeyRequest, TranslateRequest},
+        storage::redis::io::redis_io::RedisIO,
+        utils::convert::parse_to_translate_data,
+    },
+};
 
 mod application;
-mod bot;
 mod domain;
 mod infrastructure;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct User {
-    pub id: uuid::Uuid,
-
-    pub key: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WordPair {
-    pub id: uuid::Uuid,
-    pub user_id: uuid::Uuid,
-
-    pub target_text: String,
-    pub source_text: String,
-    pub target_language: String,
-    pub source_language: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Translate {
-    pub target_text: String,
-    pub source_text: String,
-    pub target_language: String,
-    pub source_language: String,
+#[derive(Debug, Clone)]
+struct AppState {
+    chat_managers: HashMap<ChatId, ChatManager>
 }
 
 #[tokio::main]
-async fn main() {
-    pretty_env_logger::init();
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt().init();
+
     log::info!("Starting bot");
 
     let bot = Bot::from_env();
 
-    Command::repl(bot, answer).await;
+    let redis_client = redis::Client::open(std::env::var("BOT_REDIS_URL")?)?;
+    let redis_io = RedisIO::new(redis_client.get_multiplexed_async_connection().await?);
+    let server_addr = std::env::var("SERVER_ADDRESS")?;
+    let chat_managers = HashMap::new();
+
+    let state = Arc::new(Mutex::new(AppState {
+        chat_managers
+    }));
+
+    Command::repl(bot, move |bot: Bot, msg: Message, cmd: Command| {
+        let mut state = state.lock().unwrap();
+        let local_redis_io = redis_io.clone();
+        let chat_manager: ChatManager;
+        if state.chat_managers.contains_key(&msg.chat.id) {
+            chat_manager = state.chat_managers[&msg.chat.id].clone();
+        } else {
+            let new_chat_manager = ChatManager::new(&msg.chat.id, local_redis_io, &server_addr).unwrap();
+            chat_manager = new_chat_manager;
+            state.chat_managers.insert(msg.chat.id, chat_manager.clone());
+        }
+        answer(bot, msg, cmd, chat_manager)
+    }).await;
+
+    Ok(())
 }
 
 #[derive(BotCommands, Clone)]
@@ -54,9 +64,11 @@ async fn main() {
 enum Command {
     #[command(description = "display this text.")]
     Help,
-    #[command(description = "Start.", parse_with = "split")]
-    Start { name: String, password: String },
-    #[command(description = "Make translate.", parse_with = "split")]
+    #[command(description = "Register.", parse_with = "split")]
+    Register { name: String, password: String },
+    #[command(description = "Login.", parse_with = "split")]
+    Login { password: String },
+    #[command(description = "Make translate.", parse_with = parse_to_translate_data)]
     Translate {
         source_text: String,
         target_language: String,
@@ -66,92 +78,76 @@ enum Command {
     Get {},
 }
 
-async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
-    let client = Client::new();
-    let chat_id = msg.chat.id;
-    let key = chat_id.to_string().parse::<i64>().unwrap() / 1000;
-    let key = i32::try_from(key).unwrap();
-    let server_addr = std::env::var("SERVER_ADDRESS").unwrap();
+async fn answer(bot: Bot, msg: Message, cmd: Command, mut chat_manager: ChatManager) -> ResponseResult<()> {
     match cmd {
         Command::Help => {
-            bot.send_message(chat_id, Command::descriptions().to_string())
+            bot.send_message(msg.chat.id, Command::descriptions().to_string())
                 .await?
         }
-        Command::Start { name, password } => {
-            let mut params = HashMap::new();
-            params.insert("key", key.to_string());
-            params.insert("name", name);
-            params.insert("password", password);
-            let resp = client
-                .post(format!("{}/user/create/", server_addr))
-                .json(&params)
-                .send()
-                .await?;
-            resp.json::<User>().await?;
-            bot.send_message(
-                chat_id, "You started!"
-            )
-            .await?
+        Command::Register { name, password } => {
+            let create_user_req = CreateUserRequest {
+                key: chat_manager.chat_key.clone(),
+                name: name,
+                password: password,
+            };
+            chat_manager
+                .register_cmd(&create_user_req)
+                .await
+                .map_err(|error| match error {
+                    _ => RequestError::Api(ApiError::Unknown(error.to_string())),
+                })?;
+
+            bot.send_message(msg.chat.id, "You registered successfully!").await?
+        }
+        Command::Login { password } => {
+            let create_user_req = LoginByKeyRequest {
+                key: chat_manager.chat_key.clone(),
+                plain_password: password,
+            };
+            chat_manager
+                .login_cmd(&create_user_req)
+                .await
+                .map_err(|error| match error {
+                    _ => RequestError::Api(ApiError::Unknown(error.to_string())),
+                })?;
+
+            bot.send_message(msg.chat.id, "You registered successfully!").await?
         }
         Command::Translate {
             source_text,
             target_language,
             source_language,
         } => {
-            let mut params = HashMap::new();
-            params.insert("source_text", source_text);
-            params.insert("target_language", target_language);
-            params.insert("source_language", source_language);
-            let url = format!(
-                "{}/translate/", server_addr
-            );
-            let resp = client.post(url).json(&params).send().await?;
-            let resp_translate = resp.json::<Translate>().await?;
-            let mut params = HashMap::new();
-            params.insert("source_text", resp_translate.source_text);
-            params.insert("target_language", resp_translate.target_language);
-            params.insert("source_language", resp_translate.source_language);
-            params.insert("target_text", resp_translate.target_text);
-            let url = format!(
-                "{}/user/key/{}/wordpair/create/",
-                server_addr, key.to_string()
-            );
-            let resp = client.post(url).json(&params).send().await?;
-            let resp_word_pair = resp.json::<WordPair>().await?;
+            let translate_request = TranslateRequest {
+                source_text,
+                target_language,
+                source_language,
+            };
+            let resp = chat_manager
+                .translate_cmd(&translate_request)
+                .await
+                .map_err(|error| match error {
+                    _ => RequestError::Api(ApiError::Unknown(error.to_string())),
+                })?;
+
             bot.send_message(
-                chat_id,
+                msg.chat.id,
                 format!(
                     "{} [{}] - {} [{}]",
-                    &resp_word_pair.source_text,
-                    &resp_word_pair.source_language,
-                    &resp_word_pair.target_text,
-                    &resp_word_pair.target_language,
+                    &resp.source_text,
+                    &resp.source_language,
+                    &resp.target_text,
+                    &resp.target_language,
                 ),
             )
             .await?
         }
         Command::Get {} => {
-            let url = format!(
-                "{}/user/key/{}/wordpairs/",
-                server_addr, key.to_string()
-            );
-            let resp = client.get(url).send().await?;
-            let resp_word_pairs = resp.json::<Vec<WordPair>>().await?;
-            for resp_word_pair in resp_word_pairs.iter() {
-                bot.send_message(
-                    msg.chat.id,
-                    format!(
-                        "{} [{}] - {} [{}]",
-                        &resp_word_pair.source_text,
-                        &resp_word_pair.source_language,
-                        &resp_word_pair.target_text,
-                        &resp_word_pair.target_language,
-                    ),
-                )
-                .await?;
-            }
-            bot.send_message(chat_id, "Done!")
-                .await?
+            chat_manager.get_cmd().await.map_err(|error| match error {
+                _ => RequestError::Api(ApiError::Unknown(error.to_string())),
+            })?;
+
+            bot.send_message(msg.chat.id, "Done!").await?
         }
     };
 

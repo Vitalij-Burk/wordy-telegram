@@ -2,6 +2,24 @@ services:
   bot:
     image: wordy_telegram:latest
     ports:
-      - 4000:4000
+      - 4001:4000
     environment:
+      - SERVER_ADDRESS=${SERVER_ADDRESS}
+      - AUTH_ADDRESS=${AUTH_ADDRESS}
       - TELOXIDE_TOKEN=${TELOXIDE_TOKEN}
+  redis:
+    image: redis:latest
+    restart: always
+    ports:
+      - "6381:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep PONG"]
+      interval: 1s
+      timeout: 3s
+      retries: 5
+    command: redis-server --appendonly yes
+
+volumes:
+  redis_data:
